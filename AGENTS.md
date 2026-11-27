@@ -2,7 +2,9 @@
 
 - Keep provider access and orchestration in Annex. This repository is the T3 companion.
 - Read docs/architecture.md before changing authentication or lifecycle behavior.
-- Do not ship workspace API keys as desktop login. Device auth requires Annex support.
+- Do not ship workspace API keys as desktop login. Use the Annex device sign-in (auth::Device).
+- Never present a replaced refresh token: all refreshes go through auth::Device's single-flight lock.
+- T3 session behaviour is unverified until docs/t3-session-verification.md passes.
 - Never log tokens, auth headers, file contents, prompts or raw upstream errors.
 - Never add a plaintext credential-store fallback.
 - Telemetry is absent today; future telemetry must be optional and off by default.

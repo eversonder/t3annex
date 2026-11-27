@@ -8,32 +8,33 @@ the infrastructure is a later product.
 ## Status
 
 Early implementation: a tested Rust library, **not yet an installable desktop app**.
-It does not yet launch or pair T3, implement device sign-in, or establish a tunnel.
-No production security guarantees or live-provider compatibility are claimed.
+It does not yet tunnel to T3 or pair T3 desktop. No production security
+guarantees or live-provider compatibility are claimed.
 
 Implemented:
 
-- Workspace-bound Annex client: list, create (explicit idempotency key), stop,
-  and bounded token-file download/delete through the existing API.
+- Annex device sign-in through the browser. The refresh token and grant stay in
+  the OS credential store (macOS Keychain, Windows Credential Manager, Linux Secret
+  Service); access tokens stay in memory. Refreshes are single-flight across
+  threads and processes, as Annex revokes a device that presents a replaced token.
+  A locked or unavailable vault fails closed, with no plaintext fallback.
+- Workspace-bound async Annex client: key info, list (by status), get, create from
+  a template with an explicit idempotency key, pause, resume, stop, commands, and
+  bounded secret-file read and delete. A 401 refreshes and retries once; a 429 waits
+  `Retry-After` (capped) a bounded number of times; errors keep Annex's code.
 - HTTPS by default, no redirects, no ambient HTTP proxy, bounded responses and
   sanitized errors. HTTP requires explicit development opt-in and a literal
   loopback address.
-- OS credential storage through macOS Keychain, Windows Credential Manager, or
-  Linux Secret Service. A locked/unavailable vault fails closed, with no plaintext fallback.
-- Generated T3 token handoff: read through the file API, save to the credential
-  store, then delete the remote file. Storage failure preserves the remote file;
-  cleanup failure is returned explicitly for retry.
-- Credential entries separated by Annex origin, workspace and sandbox.
+- T3 session hand-off: the sandbox mints a session into a never-checkpointed
+  `.annex-t3` file, the desktop saves it to the credential store and then deletes
+  the file. **Unverified against a running T3**; see
+  [the verification plan](docs/t3-session-verification.md).
 - No telemetry code, collector, or analytics dependencies. Any future desktop
   telemetry must require explicit opt-in and start disabled.
 
-The client accepts a credential supplied by its caller for development and tests.
-There is deliberately no shipped workspace-key desktop login. Scoped device
-authorization in Annex is a prerequisite for public desktop distribution.
-
 ## Development
 
-Install Rust through rustup (the repository pins Rust 1.88), then:
+Install Rust through rustup (the repository pins Rust 1.89), then:
 
 ```sh
 cargo test --locked
@@ -46,11 +47,11 @@ to compile; a Secret Service must be available to use the real credential store.
 Tests use local mock HTTP servers and an in-memory storage fixture; they neither
 touch the OS vault nor spend provider credits.
 
-For an optional read-only live smoke check, set `T3ANNEX_ORIGIN` (an HTTPS Annex
-origin), `T3ANNEX_WORKSPACE`, and `T3ANNEX_DEV_API_KEY` in your local environment,
-then run `cargo run --locked --example list`. It lists the first page, persists
-no credentials, and never starts compute. The workspace API key is development-only;
-do not distribute this example as a desktop login mechanism or put keys in shell history.
+For an optional live smoke check, run `cargo run --locked --example sign_in`
+(set `T3ANNEX_ORIGIN` to use an Annex other than `https://annex.eversonder.com`).
+It signs this machine in through the browser, stores the device sign-in in your OS
+credential store, and lists running sandboxes. It never starts compute. Revoke the
+device in the Annex dashboard when done.
 
 See [the architecture and next milestones](docs/architecture.md).
 

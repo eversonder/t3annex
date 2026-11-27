@@ -11,62 +11,77 @@ Native behavior belongs in Rust so a later desktop shell and headless runner can
 share it. This first commit establishes the client/storage boundary without
 shipping the reference projects' provider-specific lifecycle code or release machinery.
 
-## Implemented credential handoff
+## Annex contract
 
-`bootstrap::receive` downloads an already-generated T3 session token through
-Annex's file API, persists it in the OS vault, and only then deletes the handoff
-file. `SavedCleanupPending` means storage succeeded but deletion needs retry.
-After a process crash, repeat the handoff using the same token file; do not mint
-a new token for a cleanup retry. The token file must contain the token alone,
-without a trailing newline, and is bounded to 4096 bytes.
+Annex `main` now provides what this companion needs: device sign-in
+(`/v1/auth/cli/start` + `/token` with `kind: device`, `/v1/auth/device/refresh`,
+`GET /v1/key`), sandbox lifecycle (create from a template, pause, resume, stop),
+commands, the file API, and a tunnel (`wss …/sandboxes/{id}/tunnel?port=N`)
+dialled out from inside the sandbox. The Annex companion guide (26 Nov 2026) is
+the working reference; verify each endpoint against Annex source before relying
+on it. Do not add calls for things the guide marks "not in Annex".
 
-Provisioning is NOT implemented. Before wiring this handoff into a launcher:
+## Implemented
 
-- Create the handoff file atomically with owner-only access, reject symlinks, and
-  keep it outside supported checkpoint roots using an explicit tested exclusion.
-- Generate the token with T3's supported session command and redirect it directly
-  to that file. Never send the token through command output or the task journal.
-- Do not assume an arbitrary supplied token works with T3.
-- Define expiry and cleanup for abandoned setup. Handle cleanup retries without
-  reporting setup failure after the desktop already saved its credential.
-- Inspect T3's persisted session state as well as the temporary file. Annex
-  exclusions do not govern provider-native disk or memory snapshots.
-- Treat owner-readable files as readable by agent code running under that owner.
-  Neither secret injection nor file permissions isolate same-user processes.
+- `auth::Device`: browser sign-in; the refresh token and grant (workspace, secret
+  groups) live only in the OS vault, access tokens only in memory. Refreshes are
+  single-flight: a mutex in-process and an OS file lock across processes, with the
+  vault re-read inside the lock, because Annex revokes a device when a replaced
+  refresh token is presented. If the vault fails after a rotation, the new token is
+  kept in memory and used next.
+- `annex::Annex`: every call takes a token from a `TokenSource`; a 401 drops it and
+  retries once (a second 401 is `SignInAgain`); a 429 waits `Retry-After` (capped)
+  a bounded number of times. Errors keep Annex's `code` and 422 field messages;
+  `Display` never contains upstream text.
+- `t3` + `bootstrap`: T3 session hand-off (below).
 
-`RemoteTokenFile` is a low-level operation, not an attestation of those properties.
-The generic Annex API does not give this client atomic secure-read-and-delete or
-remote permission verification. Production launch stays blocked on provisioning
-and recovery tests.
+**Known gap, Annex side:** if a refresh response is lost after Annex rotated the
+token, the client holds only the replaced token, and presenting it later revokes
+the device. Annex needs a short grace window (accept the previous token once and
+return the same successor) to make this safe. Until then, a dropped refresh can
+force a new sign-in.
+
+## T3 session hand-off
+
+T3 cannot accept a session token generated elsewhere (no token-file option), so
+the companion guide's "desktop writes a `t3s_` token" step does not apply. The
+sandbox mints the session with `t3 auth session issue --token-only` into
+`$HOME/.annex-t3/session` (never checkpointed by Annex), printing only `$HOME`.
+`bootstrap::receive` then reads it once through the file API, saves it in the OS
+vault under the origin/workspace/sandbox account, and only then deletes the file.
+`SavedCleanupPending` means storage succeeded but deletion needs a retry
+(`t3::finish_handoff`); never mint a new session just to retry cleanup. The local
+proxy will present this session upstream as `Authorization: Bearer`; T3 desktop
+pairs with the proxy, never with the sandbox.
+
+This is unverified against a running T3. `docs/t3-session-verification.md` must
+pass first, notably whether T3's signing key and session store end up in
+checkpoints (then restored sandboxes would accept old sessions).
 
 ## Next milestones
 
-1. **Annex device authorization:** browser approval, per-device revocation,
-   narrowly scoped short-lived access tokens and protected refresh credentials.
-   Scope grants to explicit workspaces/resources and approved secret groups;
-   define shared-environment access rather than assume per-person ownership.
-   Serialize refresh and account for interrupted responses when detecting reuse.
-2. **Annex tunnel:** sandbox-initiated TLS connection, one-use enrollment,
-   per-incarnation connector credential, explicit local destinations, stream and
-   bandwidth limits. Check client authorization on attachment and terminate live
-   streams when it is revoked. Revoking one viewer does not revoke other viewers
-   or the connector; ending the sandbox does.
-3. **T3 provisioning and pairing:** pin a compatible T3 runtime, use its existing
-   pairing protocol, authenticate all local access, validate Host and actual T3
-   origins, and prevent direct endpoints from bypassing Annex. Remote output
-   cannot authorize local commands or file writes. Account for approvals and
-   active work when deciding whether an environment can pause.
-4. **Desktop shell:** native credential-store integration, device login, environment
-   list/create/connect, reconnect and cleanup status. No telemetry by default.
-5. **Fleet runner:** jobs claimed through Annex task tokens, isolated workspaces,
-   duplicate-safe completion, results and explicit concurrency/spending limits.
-   A task token can access other workers' shared state within its task; don't
-   describe it as exclusive to one sandbox.
+1. **Verify T3 sessions** (`docs/t3-session-verification.md`).
+2. **Tunnel client:** native WebSocket with the device bearer, a JSON preamble
+   (`status`, `ready`, `error`) then raw bytes; one WebSocket per TCP connection,
+   few and long-lived; no half-close; backoff 1–30 s; no reconnect after "access
+   ended" until re-authorized.
+3. **Local proxy and pairing:** owner-only Unix socket / named pipe preferred,
+   otherwise `127.0.0.1` on a random port; one-time pairing code (≥8 chars, 2 min,
+   single use, 5 attempts); paired secret on every connection; exact Host check,
+   no CORS, Origin only T3's own; relay only.
+4. **Lifecycle:** sleep/wake, pause/resume (re-run the idempotent T3 start),
+   restore/replacement (new sandbox id → new session), stop (forget the session),
+   revocation (clear the vault), 12-hour tunnel limit.
+5. **Desktop shell:** device login, environment list/create/connect, reconnect
+   and cleanup status. No telemetry by default.
+6. **Fleet runner:** jobs claimed through Annex task tokens, isolated workspaces,
+   duplicate-safe completion, explicit concurrency and spending limits. A task
+   token can reach other workers' shared state within its task.
+7. **Per-provider end-to-end check** before claiming support for a provider.
 
-These server features do not exist in the Annex checkout reviewed at commit
-`3c351d4`. Implement them in Annex and test the public contract before adding
-fictional endpoints to this client. Do not copy published claims about a terminal
-tunnel without verifying the implementation in the target revision.
+A device token is a workspace key in the approver's name: within the workspace it
+can manage any sandbox, not only ones this app made. Scoping devices to resources
+would need Annex work; until then, do not describe it as narrower.
 
 ## Credentials and trust
 
