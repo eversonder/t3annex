@@ -2,9 +2,13 @@
 use std::{
     collections::HashMap,
     io::{Read, Write},
-    net::TcpListener,
-    sync::{Arc, Mutex},
+    net::{SocketAddr, TcpListener, TcpStream},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     thread,
+    time::Duration,
 };
 use t3annex::{
     credentials::{CredentialStore, Secret},
@@ -50,20 +54,40 @@ pub fn reply(status: &'static str, body: impl Into<String>) -> Reply {
 pub struct Mock {
     pub origin: Origin,
     pub requests: Arc<Mutex<Vec<Request>>>,
+    addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+    acceptor: Option<thread::JoinHandle<()>>,
+}
+
+/// Stops the accept loop: a thread left blocked in `accept` kept the Windows test process from exiting.
+impl Drop for Mock {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect_timeout(&self.addr, Duration::from_secs(1));
+        if let Some(t) = self.acceptor.take() {
+            let _ = t.join();
+        }
+    }
 }
 
 impl Mock {
     /// Serves each connection on its own thread so concurrent clients really race.
     pub fn start(handler: impl Fn(&Request) -> Reply + Send + Sync + 'static) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
+        let addr = listener.local_addr().unwrap();
+        let url = format!("http://{addr}");
         let requests = Arc::new(Mutex::new(Vec::new()));
-        let (log, handler) = (requests.clone(), Arc::new(handler));
-        thread::spawn(move || {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (log, handler, stopping) = (requests.clone(), Arc::new(handler), stop.clone());
+        let acceptor = thread::spawn(move || {
             for socket in listener.incoming() {
+                if stopping.load(Ordering::SeqCst) {
+                    return;
+                }
                 let (log, handler) = (log.clone(), handler.clone());
                 thread::spawn(move || {
-                    let mut socket = socket.unwrap();
+                    let Ok(mut socket) = socket else { return };
+                    let _ = socket.set_read_timeout(Some(Duration::from_secs(5)));
                     let mut head = Vec::new();
                     let mut byte = [0];
                     while !head.ends_with(b"\r\n\r\n") {
@@ -85,7 +109,9 @@ impl Mock {
                         .map(|v| v.trim().parse().unwrap())
                         .unwrap_or(0);
                     let mut body = vec![0; len];
-                    socket.read_exact(&mut body).unwrap();
+                    if socket.read_exact(&mut body).is_err() {
+                        return;
+                    }
                     request.body = String::from_utf8(body).unwrap();
                     let r = handler(&request);
                     log.lock().unwrap().push(request);
@@ -103,6 +129,9 @@ impl Mock {
         Self {
             origin: Origin::new(&url, true).unwrap(),
             requests,
+            addr,
+            stop,
+            acceptor: Some(acceptor),
         }
     }
 
