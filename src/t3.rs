@@ -38,6 +38,22 @@ printf %s "$tok" >"$f"
 unset tok
 printf %s "$HOME""#;
 
+/// Starts T3 on loopback unless it already answers there; safe to repeat (after resume, too).
+///
+/// Verified against T3 0.1.13 (scripts/verify-t3-stage0.sh):
+/// - Health is "does the port answer", not `pgrep`: after SIGTERM, T3 stops listening before its
+///   process exits (seconds), so a process check can leave the server down. Leftovers are killed.
+///   The `[t]3` pattern stops `pkill` matching the shell running this command.
+/// - Output goes to /dev/null: `t3 serve` prints a live pairing code and pairing URL on start
+///   even without a terminal, and a pairing code can be exchanged for a full session.
+/// - With an explicit `--port`, T3 exits if the port is taken rather than moving to another one.
+pub const START_SERVER: &str = r#"mkdir -p -m 700 "$HOME/.annex-t3"
+if ! curl -s -o /dev/null --max-time 2 http://127.0.0.1:3773/; then
+  pkill -u "$(id -u)" -f '[t]3 serve --host 127.0.0.1 --port 3773' && sleep 2
+  pkill -9 -u "$(id -u)" -f '[t]3 serve --host 127.0.0.1 --port 3773'
+  setsid nohup t3 serve --host 127.0.0.1 --port 3773 >/dev/null 2>&1 </dev/null &
+fi"#;
+
 /// Mints a T3 session in the sandbox and stores it under the sandbox's credential account.
 /// Retry on `SavedCleanupPending` by calling `finish_handoff`; do not mint again.
 pub async fn issue_session<T: TokenSource>(
