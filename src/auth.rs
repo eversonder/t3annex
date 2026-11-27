@@ -16,10 +16,10 @@ use crate::{
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
 use std::{
-    fs::{File, OpenOptions},
+    fs::{File, OpenOptions, TryLockError},
     future::Future,
     path::PathBuf,
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 use tokio::sync::Mutex;
 
@@ -27,6 +27,8 @@ use tokio::sync::Mutex;
 const EARLY: Duration = Duration::from_secs(5 * 60);
 const MAX_JSON: u64 = 64 * 1024;
 const MAX_RATE_LIMIT_RETRIES: u32 = 3;
+/// Longer than one refresh can take in another process (request timeout plus rate-limit waits).
+const LOCK_WAIT: Duration = Duration::from_secs(300);
 
 /// Anything that can supply a bearer token for Annex calls.
 pub trait TokenSource: Send + Sync {
@@ -304,20 +306,26 @@ impl<S: CredentialStore> Device<S> {
         }
     }
 
+    /// Cross-process lock, polled with `try_lock` so no thread ever sits in a blocking OS lock
+    /// call: such a thread cannot be cancelled and can keep a Windows process from exiting.
+    /// The OS releases the lock when the returned `File` is dropped or its process dies.
     async fn file_lock(&self) -> Result<File> {
-        let path = self.lock_path.clone();
-        tokio::task::spawn_blocking(move || {
-            let file = OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .write(true)
-                .open(path)
-                .map_err(|_| Error::CredentialStore)?;
-            file.lock().map_err(|_| Error::CredentialStore)?;
-            Ok(file) // dropping the File releases the lock
-        })
-        .await
-        .map_err(|_| Error::CredentialStore)?
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&self.lock_path)
+            .map_err(|_| Error::CredentialStore)?;
+        let deadline = Instant::now() + LOCK_WAIT;
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(file),
+                Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(20)).await
+                }
+                Err(_) => return Err(Error::CredentialStore),
+            }
+        }
     }
 
     /// POST returning `Some(resource)` for 200/201, `None` for 202.
