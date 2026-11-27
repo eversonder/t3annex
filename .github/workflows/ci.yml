@@ -17,6 +17,13 @@ jobs:
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config
       - run: cargo fmt --check
-      - run: cargo test --locked
+      - run: cargo test --locked --no-run
+      # One test at a time, so each name prints before it runs; a shell timeout (not a step
+      # timeout, which drops the log) turns a hang into an ordinary failure naming the test.
+      - if: runner.os != 'Windows'
+        run: cargo test --locked
         timeout-minutes: 10
+      - if: runner.os == 'Windows'
+        shell: bash
+        run: timeout 300 cargo test --locked -- --test-threads=1
       - run: cargo clippy --locked --all-targets -- -D warnings
