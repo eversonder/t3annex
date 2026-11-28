@@ -145,27 +145,39 @@ info 0.13 "planted session symlink: script exit $rc, session now a regular file:
 rm -f "$D/session"
 
 echo "== where T3 keeps its secrets (0.14)"
-if [ -d "$HOME/.t3" ]; then
-  info 0.14 "state dir ~/.t3 (Annex checkpoints include it: not under .annex*)"
-  find "$HOME/.t3" -maxdepth 3 \( -path '*secret*' -o -name '*.db' -o -name '*.sqlite*' -o -name '*.bin' -o -name '*key*' \) -printf 'INFO 0.14 %m %s %P\n' 2>/dev/null | head -20
-  k=$(find "$HOME/.t3" -name 'server-signing-key.bin' | head -1)
-  if [ -n "$k" ]; then check 0.14 "signing key is mode 600" test "$(stat -c %a "$k")" = 600; else info 0.14 "no server-signing-key.bin found"; fi
-  hits=0; for t in "$T1" "$T2"; do [ -n "$t" ] && hits=$((hits + $(grep -rlF -- "$t" "$HOME/.t3" 2>/dev/null | wc -l))); done
-  check 0.14 "issued tokens are not stored in plaintext under ~/.t3" test $hits -eq 0
-else
-  info 0.14 "no ~/.t3 directory; state dir is elsewhere"
-fi
+S="$D/t3-secrets"
+start; wait_listen   # the hostile checks above removed .annex-t3; the scripts recreate it
+find "$HOME/.t3/userdata" -maxdepth 1 -name secrets -printf 'INFO 0.14 ~/.t3/userdata/%P -> %l\n'
+find "$S" -maxdepth 1 -type f -printf 'INFO 0.14 %m %s .annex-t3/t3-secrets/%P\n' 2>/dev/null
+check 0.14 "~/.t3/userdata/secrets is a symlink into .annex-t3" test "$(readlink "$HOME/.t3/userdata/secrets")" = "$S"
+check 0.14 "the signing key lives under .annex-t3 (left out of checkpoints)" test -f "$S/server-signing-key.bin"
+check 0.14 "signing key is mode 600" test "$(stat -c %a "$S/server-signing-key.bin" 2>/dev/null)" = 600
+check 0.14 "no signing key outside .annex-t3" test -z "$(find "$HOME/.t3" -name 'server-signing-key.bin' 2>/dev/null)"
+hits=0; for t in "$T1" "$T2"; do [ -n "$t" ] && hits=$((hits + $(grep -rlF -- "$t" "$HOME/.t3" "$S" 2>/dev/null | wc -l))); done
+check 0.14 "issued tokens are not stored in plaintext" test $hits -eq 0
 
-echo "== candidate fix for checkpoint leakage: T3 state under .annex-t3 (0.15)"
-export T3CODE_HOME="$D/t3home"
-mkdir -p -m 700 "$D"
-issue T3
-check 0.15 "issue works with T3CODE_HOME under .annex-t3" test -n "$T3"
+echo "== restored from a checkpoint: keys left behind (0.15)"
+issue T4; start
+r=$(ready "$T4"); check 0.15 "token issued before the restore works" test "${r%% *}" = 200
+stop; rm -rf "$D"   # what a restore into a new sandbox looks like: .annex-t3 never arrives
 start; wait_listen
-r=$(ready "$T3"); info 0.15 "relocated: $r"
-check 0.15 "server with relocated state accepts that token" test "${r%% *}" = 200
-check 0.15 "relocated state holds the signing key" test -n "$(find "$T3CODE_HOME" -name 'server-signing-key.bin' 2>/dev/null)"
-stop; unset T3CODE_HOME
+r=$(ready "$T4"); info 0.15 "old token after restore: $r"
+check 0.15 "old token is refused after a restore" test "$(code "$T4" GET /api/projects)" = 401
+check 0.15 "T3 made fresh keys under .annex-t3" test -f "$S/server-signing-key.bin"
+issue T5; start
+r=$(ready "$T5"); check 0.15 "a fresh hand-off works after the restore" test "${r%% *}" = 200
+
+echo "== a real secrets folder is replaced, rotating the keys (0.17)"
+# What a template or an older sandbox leaves: keys in a checkpointed folder, and T3 running on them.
+stop; rm "$HOME/.t3/userdata/secrets"; cp -a "$S" "$HOME/.t3/userdata/secrets"; rm -rf "$D"
+sh -c 'setsid nohup t3 serve --host 127.0.0.1 --port 3773 >/dev/null 2>&1 </dev/null &'; wait_listen
+r=$(ready "$T5"); check 0.17 "setup: T3 running on keys in a plain folder accepts the token" test "${r%% *}" = 200
+issue T6; start
+r=$(ready "$T6"); info 0.17 "token issued after the swap: $r"
+check 0.17 "secrets is a symlink again" test -L "$HOME/.t3/userdata/secrets"
+check 0.17 "the server restarted on new keys: the new token works" test "${r%% *}" = 200
+check 0.17 "tokens from the old keys are refused" test "$(code "$T5" GET /api/projects)" = 401
+stop
 
 echo "== summary: $pass passed, $fail failed"
 [ $fail -eq 0 ]

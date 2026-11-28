@@ -6,8 +6,9 @@
 //! private `.annex-t3` file (never checkpointed by Annex) and the desktop reads it back once,
 //! saves it to the OS store, and deletes the file.
 //!
-//! UNVERIFIED: the flags below come from reading T3 v0.1.13's source, not from running it.
-//! `docs/t3-session-verification.md` is the plan that must pass before this is relied on.
+//! Verified against T3 v0.1.13 in a container (stage 0) and on a real Annex sandbox (stage 1.2,
+//! 1.4, 1.5); see `docs/t3-session-verification.md`. The end-to-end hand-off through this crate
+//! (1.1) and the cleanup retry (1.6) still need a device sign-in to run. UNVERIFIED until then.
 use crate::{
     annex::{sandbox_path, Annex, RunCommand, MAX_COMMAND_WAIT},
     auth::TokenSource,
@@ -21,22 +22,53 @@ pub const T3_VERSION: &str = "0.1.13";
 pub const T3_PORT: u16 = 3773;
 pub const HANDOFF_DIR: &str = ".annex-t3";
 
+/// Shell shared by both scripts, run first. Annex leaves only `.annex*` paths out of checkpoints and
+/// template layers, and T3 keeps its server signing key in `~/.t3/userdata/secrets`. With the key in a
+/// checkpoint, every restored or cloned sandbox accepts old sessions and can mint new ones (stage 1.4,
+/// verified on Annex 28 Nov 2026). So `secrets` is kept as a symlink to `~/.annex-t3/t3-secrets`, while
+/// the rest of T3's data (projects, threads, settings) stays checkpointed. In a restored sandbox the link
+/// arrives dangling, the target is recreated empty, and T3 makes fresh keys: old sessions are refused.
+///
+/// A real `secrets` folder (from a template or an older sandbox) is deleted, which rotates the keys. A
+/// running T3 still holds the old key in memory, so it is stopped; START_SERVER brings it back.
+/// `.annex-t3` must be a real directory: a symlink or file there makes the script exit 64.
+macro_rules! secrets_prelude {
+    () => {
+        r#"d="$HOME/.annex-t3"
+if [ -L "$d" ] || { [ -e "$d" ] && [ ! -d "$d" ]; }; then exit 64; fi
+mkdir -p "$d/t3-secrets"
+chmod 700 "$d" "$d/t3-secrets"
+u="$HOME/.t3/userdata"
+mkdir -p "$u"
+if [ "$(readlink "$u/secrets" 2>/dev/null)" != "$d/t3-secrets" ]; then
+  pkill -u "$(id -u)" -f '[t]3 serve --host 127.0.0.1 --port 3773' && sleep 2
+  pkill -9 -u "$(id -u)" -f '[t]3 serve --host 127.0.0.1 --port 3773' || true
+  rm -rf "$u/secrets"
+  ln -s "$d/t3-secrets" "$u/secrets"
+fi
+"#
+    };
+}
+
 /// Shell run in the sandbox. Command text and output are stored in Annex Activity, so the token
 /// never appears in either: it goes from T3 into a variable and then a fresh owner-only file.
 /// `set -C` (noclobber) refuses to write through a pre-planted file or symlink. Prints only `$HOME`.
-pub const ISSUE_SESSION: &str = r#"set -euC
-umask 077
-d="$HOME/.annex-t3"
-if [ -L "$d" ] || { [ -e "$d" ] && [ ! -d "$d" ]; }; then exit 64; fi
-mkdir -p "$d"
-chmod 700 "$d"
-f="$d/session"
+/// Issuing can fail while T3 sets up a fresh data folder for its first start (seen on Annex), so it is
+/// retried. Run START_SERVER after it: the prelude may have stopped the server.
+pub const ISSUE_SESSION: &str = concat!(
+    "set -euC\numask 077\n",
+    secrets_prelude!(),
+    r#"f="$d/session"
 rm -f "$f"
-tok=$(t3 auth session issue --token-only --ttl 30d --label t3annex)
+i=0
+until tok=$(t3 auth session issue --token-only --ttl 30d --label t3annex 2>/dev/null); do
+  i=$((i+1)); [ "$i" -lt 5 ] || exit 65; sleep 2
+done
 [ -n "$tok" ] || exit 65
 printf %s "$tok" >"$f"
 unset tok
-printf %s "$HOME""#;
+printf %s "$HOME""#
+);
 
 /// Starts T3 on loopback unless it already answers there; safe to repeat (after resume, too).
 ///
@@ -47,12 +79,15 @@ printf %s "$HOME""#;
 /// - Output goes to /dev/null: `t3 serve` prints a live pairing code and pairing URL on start
 ///   even without a terminal, and a pairing code can be exchanged for a full session.
 /// - With an explicit `--port`, T3 exits if the port is taken rather than moving to another one.
-pub const START_SERVER: &str = r#"mkdir -p -m 700 "$HOME/.annex-t3"
-if ! curl -s -o /dev/null --max-time 2 http://127.0.0.1:3773/; then
+pub const START_SERVER: &str = concat!(
+    "umask 077\n",
+    secrets_prelude!(),
+    r#"if ! curl -s -o /dev/null --max-time 2 http://127.0.0.1:3773/; then
   pkill -u "$(id -u)" -f '[t]3 serve --host 127.0.0.1 --port 3773' && sleep 2
   pkill -9 -u "$(id -u)" -f '[t]3 serve --host 127.0.0.1 --port 3773'
   setsid nohup t3 serve --host 127.0.0.1 --port 3773 >/dev/null 2>&1 </dev/null &
-fi"#;
+fi"#
+);
 
 /// Mints a T3 session in the sandbox and stores it under the sandbox's credential account.
 /// Retry on `SavedCleanupPending` by calling `finish_handoff`; do not mint again.

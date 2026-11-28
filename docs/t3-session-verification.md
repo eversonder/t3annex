@@ -1,7 +1,7 @@
 # Verifying T3 session authentication (problem 2)
 
-`src/t3.rs` assumes a T3 behaviour that nobody here has run yet. This plan must pass before the
-tunnel client and local proxy rely on it. Record results (pass, fail, observed output) in this file.
+`src/t3.rs` relies on T3 behaviour checked here: stage 0 in a container, and stage 1.2, 1.4 and 1.5 on a
+real Annex sandbox. 1.1, 1.3 and 1.6 are still open. Record results (pass, fail, observed output) in this file.
 
 ## What is known, and from where
 
@@ -91,11 +91,17 @@ the pinned tag.
   and uses `[t]3` patterns.
 - **0.13 passes.** A symlinked or file `.annex-t3` makes the script refuse (exit 64). A planted `session` symlink is
   removed, not written through.
-- **0.14 passes.** State is in `~/.t3/userdata`: `secrets/` (0700) holds `server-signing-key.bin` and three other
-  keys (0600), plus `statev2.sqlite`. Issued tokens are not stored in plaintext. Because `~/.t3` is
-  **not** under `.annex*`, 1.4 is expected to fail as things stand.
-- **0.15 passes.** With `T3CODE_HOME=$HOME/.annex-t3/t3home`, issue and serve work and the keys live there. That
-  is the candidate fix for 1.4. Check what else moves with it (projects, settings) before adopting.
+- **0.14 passes.** T3 keeps its state in `~/.t3/userdata`. `secrets/` (0700) holds `server-signing-key.bin` and three other
+  keys (0600), next to `statev2.sqlite` (projects, threads). Issued tokens are not stored in plaintext. Stage 1.4
+  showed the keys travel in checkpoints, so the scripts now keep `secrets` as a symlink to
+  `~/.annex-t3/t3-secrets`. 0.14 checks the link and that no key is left outside `.annex-t3`.
+- **0.15 (was: `T3CODE_HOME` under `.annex-t3`) replaced.** Moving all of `T3CODE_HOME` works too (1.4), but it
+  drops T3's projects, threads and settings from checkpoints. 0.15 now simulates a restore by removing
+  `.annex-t3`: the old token is refused, T3 makes fresh keys, and a new hand-off works.
+- **0.17 passes.** A plain `secrets` folder, as an older sandbox or a template layer would leave it, is replaced by
+  the link. The running T3 is stopped and restarted on new keys; old tokens are refused.
+
+Re-run 28 Nov 2026 with the secrets link: 45/45, twice.
 
 New follow-up: a default `session issue` grants every scope (`access:write`, `settings:write`,
 `providers:manage`, `filesystem:write`, …). Find the minimum scopes T3 desktop needs through the proxy and
@@ -121,6 +127,38 @@ cloned sandbox accepts the old token, and anyone holding a checkpoint can mint n
 fix if it fails: run T3 with `T3CODE_HOME` (or just its `secrets/` dir) under `$HOME/.annex-t3/`,
 then re-check what user data that also drops from checkpoints.
 
+### Stage 1 results: 28 Nov 2026, agent37 (Debian 12, x86_64, non-root `node`), T3 v0.1.13
+
+Run through the Annex MCP connector, so 1.1 (the crate's own hand-off into the OS keychain) and 1.6 (which needs
+`finish_handoff`) wait for a device sign-in, and 1.3 waits for a tunnel client. The installer hash matched stage 0.
+The scripts were the exact `src/t3.rs` text (hashes compared). The two sandboxes cost about $0.002.
+
+- **Hand-off script on a real sandbox.** Exit 0. The token file was 0600, 671 bytes, in a 0700 dir. The token
+  gave 200 on `/api/projects`; no token or a wrong one gave 401. Running the start command again changed nothing.
+- **1.2 passes.** Activity holds only the script text and `/home/node`. A stray `/tmp/t3-token-*` dir from
+  T3 holds only a socket.
+- **1.4 fails as predicted, and the fix is verified.** With no `/workspace`, checkpoints save `$HOME`. The
+  checkpoint held all four files of `~/.t3/userdata/secrets`, at mode 0600; `.annex-t3` was left out. One restore into a
+  new sandbox tested three layouts:
+
+  | Layout in the restored sandbox | Old token |
+  |---|---|
+  | Default `~/.t3` | **200** (the clone trusts it) |
+  | `T3CODE_HOME=~/.annex-t3/t3home` | 401 |
+  | `secrets` symlinked into `.annex-t3`, the rest of T3's data checkpointed | 401; the projects DB came back |
+
+  The scripts now use the third layout (see 0.14, 0.15, 0.17).
+- **1.5 passes on agent37.** Pause is a real suspend that keeps processes: after unpause, T3 was still serving, the
+  start command did nothing, and the token still worked. Where a provider kills processes on pause, the start
+  command brings T3 back (0.16).
+- **Found: issuing can race T3's first start.** On an empty data folder, `session issue` right after `t3 serve` failed
+  once with no output. `ISSUE_SESSION` now retries (5 tries, 2 s apart).
+- **Found: checkpoint size.** Annex leaves `~/.t3/runtime/.../node_modules` out but keeps the rest of T3's
+  runtime. That is 1,236 files and 350 MB, and 6.5 min to capture on agent37, whose file transfer is 360 KB per command down
+  and 64 KB up. With `.t3/runtime` excluded and T3 reinstalled by the recipe, it was 60 files, 11 MB and 14 s. The
+  companion should pass `exclude: [".t3/runtime"]` and a reinstall recipe for T3 sandboxes, or Annex should
+  treat `.t3/runtime` as rebuildable.
+
 ## Stage 2: each supported provider
 
 Repeat 1.1–1.5 on every provider the companion will claim to support (the companion guide's
@@ -136,5 +174,6 @@ task 12), recording how long the first and second tunnel opens take.
 
 ## Exit criteria
 
-Stage 0 all pass (or fixed and re-run), plus 1.1–1.4 pass on at least one provider. Then remove the
-UNVERIFIED note from `src/t3.rs` and record the verified T3 commit here.
+Stage 0 all pass (or fixed and re-run), plus 1.1–1.4 pass on at least one provider. Then record the
+verified T3 commit here. Status: stage 0 and 1.2, 1.4 and 1.5 pass (agent37). 1.1, 1.3 and 1.6 are open, and the
+UNVERIFIED note in `src/t3.rs` is narrowed to them.

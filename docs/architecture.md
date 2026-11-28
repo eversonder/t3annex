@@ -54,9 +54,13 @@ vault under the origin/workspace/sandbox account, and only then deletes the file
 proxy will present this session upstream as `Authorization: Bearer`; T3 desktop
 pairs with the proxy, never with the sandbox.
 
-This is unverified against a running T3. `docs/t3-session-verification.md` must
-pass first, notably whether T3's signing key and session store end up in
-checkpoints (then restored sandboxes would accept old sessions).
+T3's signing key would otherwise travel in checkpoints, so a restored or cloned
+sandbox would accept old sessions (verified on Annex). Both scripts therefore keep
+`~/.t3/userdata/secrets` as a symlink into `~/.annex-t3`, which Annex never
+checkpoints, while T3's projects and threads stay checkpointed. Run
+`ISSUE_SESSION`, then `START_SERVER`. Status per check is in
+`docs/t3-session-verification.md`; the crate's own end-to-end hand-off (1.1) is
+still open.
 
 ## Next milestones
 

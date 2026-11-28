@@ -8,13 +8,10 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
 # Test the exact scripts the companion ships, not copies of them.
-extract() {
-  awk -v name="$1" '$0 ~ "^pub const " name ": &str = r#\"" {on=1; sub(/^.*r#"/, "")} on{ if (sub(/"#;$/, "")) {print; exit} print }' \
-    "$root/src/t3.rs" >"$work/$2"
-  [ -s "$work/$2" ] || { echo "could not extract $1 from src/t3.rs" >&2; exit 1; }
-}
-extract ISSUE_SESSION issue_session.sh
-extract START_SERVER start_server.sh
+cargo run -q --locked --manifest-path "$root/Cargo.toml" --example t3_scripts -- "$work"
+for f in issue_session.sh start_server.sh; do
+  [ -s "$work/$f" ] || { echo "could not write $f from src/t3.rs" >&2; exit 1; }
+done
 cp "$root/scripts/stage0/checks.sh" "$work/checks.sh"
 
 image="t3annex-stage0:$version"

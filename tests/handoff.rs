@@ -157,3 +157,20 @@ async fn failed_issue_reads_nothing() {
     ));
     assert_eq!(mock.requests().len(), 1);
 }
+
+#[test]
+fn both_scripts_keep_t3_signing_keys_out_of_checkpoints() {
+    // Annex checkpoints everything outside `.annex*`; T3's keys must live there (stage 1.4).
+    for c in [t3::ISSUE_SESSION, t3::START_SERVER] {
+        assert!(c.contains(r#"ln -s "$d/t3-secrets" "$u/secrets""#));
+        let refuse = c.find("exit 64").expect("refuses a planted .annex-t3");
+        assert!(
+            refuse < c.find("mkdir").unwrap(),
+            "checks before creating anything"
+        );
+    }
+    assert!(
+        t3::START_SERVER.find("t3-secrets").unwrap()
+            < t3::START_SERVER.find("t3 serve --host").unwrap()
+    );
+}
